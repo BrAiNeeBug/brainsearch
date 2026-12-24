@@ -17,17 +17,25 @@ main.on h1{font-size:32px}
 article{margin:22px 0;overflow-wrap:anywhere}
 article a{color:var(--link);font-size:19px;text-decoration:none}article a:hover{text-decoration:underline}
 article small{display:block;color:var(--hi)}article p{margin:2px 0;color:var(--dim)}
+#sb{color:var(--hi);background:none;border:0;padding:0;margin-left:8px;font:inherit;text-decoration:underline;cursor:pointer}
+.cards{display:grid;grid-template-columns:repeat(5,1fr);gap:8px}
+@media(max-width:600px){.cards{grid-template-columns:repeat(2,1fr)}}
+.cards div,section{background:#0d2234e6;border:1px solid #38e1ff44;border-radius:12px;padding:10px 14px}
+.cards b{display:block;font-size:24px;font-weight:300;color:var(--hi)}.cards span,.note{color:var(--dim);font-size:13px}
+section{margin-top:12px}h2{margin:0 0 6px;font-size:16px;font-weight:500}
+.row{display:flex;justify-content:space-between;gap:12px;padding:2px 6px;cursor:pointer;background:linear-gradient(#38e1ff22,#38e1ff22) no-repeat;overflow-wrap:anywhere}
+.row:hover{color:var(--link)}.row span:last-child{white-space:nowrap;color:var(--dim)}
 </style></head><body>
 <canvas id="c"></canvas>
 <main id="m">
 <h1>BrAiNSearch</h1>
 <input id="q" type="search" placeholder="Search your own web..." autofocus autocomplete="off">
-<div id="info"><span id="st">Loading database...</span> <label>Load DB file<input id="f" type="file" accept=".tsv,.txt,.gz" hidden></label></div>
+<div id="info"><span id="st">Loading database...</span> <label>Load DB file<input id="f" type="file" accept=".tsv,.txt,.gz" hidden></label><button id="sb">Statistics</button></div>
 <div id="r"></div>
 </main>
 <script>
 const $=id=>document.getElementById(id);
-let pages=[],refs=new Map();
+let pages=[],refs=new Map(),stats=false;
 
 const site=h=>{
   if(/^[\d.]+$/.test(h))return h;
@@ -35,15 +43,20 @@ const site=h=>{
   return p.slice(/^(co|com|org|net)\.\w\w$/.test(p.slice(-2).join('.'))?-3:-2).join('.');
 };
 
+// decode HTML entities (&#228; &auml; &ndash; ...), one at a time so no markup gets parsed
+const ta=document.createElement('textarea');
+const decode=s=>s.replace(/&(#\d+|#x[\da-f]+|[a-z][a-z\d]+);/gi,m=>{ta.innerHTML=m;return ta.value});
+
 // line: url <TAB> title <TAB> text <TAB> linked hosts (comma separated)
 function parse(src){
   pages=[];refs=new Map();
   for(const line of src.split(/\r?\n/)){
-    const [url,title='',text='',links='']=line.split('\t');
+    let [url,title='',text='',links='']=line.split('\t');
+    title=decode(title);text=decode(text);
     let u;try{u=new URL(url)}catch{continue}
     if(!/^https?:$/.test(u.protocol))continue;
     const host=u.hostname.replace(/^www\./,''),dom=site(host);
-    pages.push({url,title,text,host,dom,root:u.pathname==='/'&&!u.search,
+    pages.push({url,title,text,host,dom,out:links.split(',').filter(Boolean).length,https:u.protocol==='https:',root:u.pathname==='/'&&!u.search,
       hay:(url+' '+title+' '+text).toLowerCase()});
     for(const l of links.split(',')){
       if(!l)continue;
@@ -73,7 +86,10 @@ function el(tag,text,parent){const e=document.createElement(tag);e.textContent=t
 function search(){
   const words=$('q').value.toLowerCase().split(/\s+/).filter(Boolean),r=$('r');
   r.textContent='';
-  $('m').classList.toggle('on',words.length>0);
+  if(words.length)stats=false;
+  $('sb').textContent=stats?'Close statistics':'Statistics';
+  $('m').classList.toggle('on',stats||words.length>0);
+  if(stats)showStats(r);
   if(!words.length)return;
   const t0=performance.now();
   const hits=pages.map(p=>[score(p,words),p]).filter(h=>h[0]).sort((a,b)=>b[0]-a[0]);
@@ -85,6 +101,47 @@ function search(){
     el('p',p.text.slice(0,180),a);
   }
 }
+// count pages (or distinct values of "uniq") per key, biggest first
+function group(key,uniq){
+  const m=new Map();
+  for(const p of pages){
+    const k=key(p);if(!k)continue;
+    if(!m.has(k))m.set(k,uniq?new Set():0);
+    if(uniq)m.get(k).add(uniq(p));else m.set(k,m.get(k)+1);
+  }
+  return [...m].map(([k,v])=>[k,uniq?v.size:v]).sort((a,b)=>b[1]-a[1]);
+}
+
+function table(title,rows,unit,parent,find=k=>k){
+  if(!rows.length)return;
+  const s=el('section','',parent),max=rows[0][1];
+  el('h2',title,s);
+  for(const [k,n] of rows.slice(0,15)){
+    const d=el('div','',s);d.className='row';
+    d.style.backgroundSize=`${n/max*100}% 100%`;
+    el('span',k,d);el('span',`${n.toLocaleString('en')} ${unit}`,d);
+    d.onclick=()=>{$('q').value=find(k);search();scrollTo(0,0)};
+  }
+}
+
+function showStats(r){
+  if(!pages.length){el('p','No database yet.',r);return}
+  const doms=group(p=>p.dom),hosts=group(p=>p.host);
+  const share=f=>Math.round(pages.filter(f).length/pages.length*100)+' %';
+  const c=el('div','',r);c.className='cards';
+  for(const [label,v] of [['pages',pages.length],['domains',doms.length],['hosts',hosts.length],
+    ['linked domains',refs.size],['pages per domain',(pages.length/doms.length).toFixed(1)],
+    ['links per page',(pages.reduce((n,p)=>n+p.out,0)/pages.length).toFixed(1)],['top-level domains',group(p=>/^[\d.]+$/.test(p.host)?'':p.host.split('.').pop()).length],
+    ['HTTPS',share(p=>p.https)],['without title',share(p=>!p.title)],['without description',share(p=>!p.text)]]){
+    const d=el('div','',c);el('b',v.toLocaleString('en'),d);el('span',label,d);
+  }
+  table('Pages per domain',doms,'pages',r);
+  table('Pages per host',hosts,'pages',r);
+  table('Most linked domains',[...refs].map(([k,v])=>[k,v.size]).sort((a,b)=>b[1]-a[1]),'sites',r);
+  table('Top-level domains',group(p=>/^[\d.]+$/.test(p.host)?'':'.'+p.host.split('.').pop()),'pages',r);
+}
+$('sb').onclick=()=>{stats=!stats;$('q').value='';search()};
+
 let timer;$('q').oninput=()=>{clearTimeout(timer);timer=setTimeout(search,120)};
 
 // IndexedDB keeps the last DB for offline use
