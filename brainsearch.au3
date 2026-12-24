@@ -496,19 +496,46 @@ Func _Export($bManual = False)
     FileClose($h)
     FileMove($EXPORT & ".tmp", $EXPORT, 1)
 
-    $sUploadState = _Upload() & " " & @HOUR & ":" & @MIN
+    Local $bZipped = _Gzip($EXPORT, $EXPORT & ".gz")
+    FileDelete($EXPORT) ; only the compressed export is needed
+    If $bZipped Then
+        $sUploadState = _Upload()
+        ; uploaded everywhere: no local copy needed (kept if an upload failed)
+        If Not @error And ($sUploadDir <> "" Or $sFtpHost <> "") Then FileDelete($EXPORT & ".gz")
+    Else
+        $sUploadState = "gzip FAILED"
+    EndIf
+    $sUploadState &= " " & @HOUR & ":" & @MIN
     If $bManual Then MsgBox(64, "BrAiNSearch", $dOut.Count & " pages exported, " & $sUploadState, 10)
+EndFunc
+
+; gzip via the built-in PowerShell, no extra tools needed
+Func _Gzip($sSrc, $sDst)
+    Local $sCmd = "$ErrorActionPreference='Stop';" & _
+            "$i=[IO.File]::OpenRead('" & StringReplace($sSrc, "'", "''") & "');" & _
+            "$o=[IO.File]::Create('" & StringReplace($sDst & ".tmp", "'", "''") & "');" & _
+            "$z=New-Object IO.Compression.GZipStream($o,[IO.Compression.CompressionMode]::Compress);" & _
+            "$i.CopyTo($z);$z.Close();$i.Close()"
+    Local $iExit = RunWait('powershell.exe -NoProfile -NonInteractive -Command "' & $sCmd & '"', @ScriptDir, @SW_HIDE)
+    If @error Or $iExit <> 0 Then Return False
+    Return FileMove($sDst & ".tmp", $sDst, 1) = 1
 EndFunc
 
 ; uploads under a temp name first, so the web page never gets a half file
 Func _Upload()
-    Local $sRes = "local only"
+    Local $sRes = "local only", $sGz = $EXPORT & ".gz", $iFail = 0
+    Local $sRemote = StringRegExpReplace($sFtpPath, "(?i)\.gz$", "") & ".gz"
 
     If $sUploadDir <> "" Then
-        Local $sDst = $sUploadDir & "\brain.tsv"
+        Local $sDst = $sUploadDir & "\brain.tsv.gz"
         $sRes = "copy FAILED"
-        If FileCopy($EXPORT, $sDst & ".tmp", 1 + 8) Then
+        If FileCopy($sGz, $sDst & ".tmp", 1 + 8) Then
             If FileMove($sDst & ".tmp", $sDst, 1) Then $sRes = "copied"
+        EndIf
+        If $sRes = "copied" Then
+            FileDelete($sUploadDir & "\brain.tsv") ; old uncompressed file
+        Else
+            $iFail = 1
         EndIf
     EndIf
 
@@ -517,16 +544,18 @@ Func _Upload()
         Local $hOpen = _FTP_Open("BrAiNSearch")
         Local $hConn = _FTP_Connect($hOpen, $sFtpHost, $sFtpUser, $sFtpPass, 1, $iFtpPort)
         If $hConn Then
-            If _FTP_FilePut($hConn, $EXPORT, $sFtpPath & ".tmp") Then
-                _FTP_FileDelete($hConn, $sFtpPath)
-                If _FTP_FileRename($hConn, $sFtpPath & ".tmp", $sFtpPath) Then $sRes = "FTP ok"
+            If _FTP_FilePut($hConn, $sGz, $sRemote & ".tmp") Then
+                _FTP_FileDelete($hConn, $sRemote)
+                If _FTP_FileRename($hConn, $sRemote & ".tmp", $sRemote) Then $sRes = "FTP ok"
             EndIf
+            If $sRes = "FTP ok" Then _FTP_FileDelete($hConn, StringTrimRight($sRemote, 3)) ; old uncompressed file
             _FTP_Close($hConn)
         EndIf
+        If $sRes <> "FTP ok" Then $iFail = 1
         _FTP_Close($hOpen)
     EndIf
 
-    Return $sRes
+    Return SetError($iFail, 0, $sRes)
 EndFunc
 
 
@@ -750,6 +779,7 @@ Func _ServerMain()
     $idExit = TrayCreateItem("Exit")
     TraySetState($TRAY_ICONSTATE_SHOW)
 
+    _CompressData()
     _StartCrawler()
 
     Local $iListen = TCPListen($sBind, $iPort)
@@ -795,6 +825,13 @@ Func _ServerMain()
 
         Sleep(10)
     WEnd
+EndFunc
+
+; transparent NTFS compression: crawler and search keep using the files as usual
+Func _CompressData()
+    If Not FileExists($DB) Then FileClose(FileOpen($DB, 1))
+    RunWait('compact.exe /c /q "' & $bsfiles_path & '"', @ScriptDir, @SW_HIDE) ; new files inherit
+    RunWait('compact.exe /c /q "' & $DB & '"', @ScriptDir, @SW_HIDE) ; existing DB
 EndFunc
 
 Func _StartCrawler()
