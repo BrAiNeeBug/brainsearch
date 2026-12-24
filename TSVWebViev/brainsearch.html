@@ -1,0 +1,136 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>BrAiNSearch</title>
+<style>
+:root{--bg:#07131f;--fg:#dff6ff;--dim:#6f93a8;--hi:#38e1ff;--link:#ffd166}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--fg);font:16px/1.5 system-ui,sans-serif}
+canvas{position:fixed;inset:0;z-index:-1}
+main{max-width:720px;margin:auto;padding:18vh 16px 40px;transition:padding .3s}
+main.on{padding-top:24px}
+h1{margin:0 0 16px;font:200 clamp(38px,10vw,72px)/1 system-ui;text-align:center;text-shadow:0 0 24px var(--hi)}
+main.on h1{font-size:32px}
+#q{width:100%;padding:14px 22px;font-size:20px;color:var(--fg);background:#0d2234e6;border:1px solid var(--hi);border-radius:40px;outline:0}
+#q:focus{box-shadow:0 0 22px #38e1ff88}
+#info{color:var(--dim);font-size:13px;text-align:center;margin:12px}
+#info label{color:var(--hi);cursor:pointer;text-decoration:underline}
+article{margin:22px 0;overflow-wrap:anywhere}
+article a{color:var(--link);font-size:19px;text-decoration:none}article a:hover{text-decoration:underline}
+article small{display:block;color:var(--hi)}article p{margin:2px 0;color:var(--dim)}
+</style></head><body>
+<canvas id="c"></canvas>
+<main id="m">
+<h1>BrAiNSearch</h1>
+<input id="q" type="search" placeholder="Search your own web..." autofocus autocomplete="off">
+<div id="info"><span id="st">Loading database...</span> <label>Load DB file<input id="f" type="file" accept=".tsv,.txt,.gz" hidden></label></div>
+<div id="r"></div>
+</main>
+<script>
+const $=id=>document.getElementById(id);
+let pages=[],refs=new Map();
+
+const site=h=>{
+  if(/^[\d.]+$/.test(h))return h;
+  const p=h.split('.');
+  return p.slice(/^(co|com|org|net)\.\w\w$/.test(p.slice(-2).join('.'))?-3:-2).join('.');
+};
+
+// line: url <TAB> title <TAB> text <TAB> linked hosts (comma separated)
+function parse(src){
+  pages=[];refs=new Map();
+  for(const line of src.split(/\r?\n/)){
+    const [url,title='',text='',links='']=line.split('\t');
+    let u;try{u=new URL(url)}catch{continue}
+    if(!/^https?:$/.test(u.protocol))continue;
+    const host=u.hostname.replace(/^www\./,''),dom=site(host);
+    pages.push({url,title,text,host,dom,root:u.pathname==='/'&&!u.search,
+      hay:(url+' '+title+' '+text).toLowerCase()});
+    for(const l of links.split(',')){
+      if(!l)continue;
+      const to=site(l.trim().toLowerCase().replace(/^www\./,''));
+      if(to===dom)continue;               // own links don't count
+      if(!refs.has(to))refs.set(to,new Set());
+      refs.get(to).add(dom);              // one vote per domain
+    }
+  }
+  $('st').textContent=pages.length.toLocaleString('en')+' pages ready.';
+  search();
+}
+
+function score(p,words){
+  let s=0;
+  const name=p.dom.split('.')[0],t=p.title.toLowerCase(),x=p.text.toLowerCase();
+  for(const w of words){
+    if(!p.hay.includes(w))return 0;
+    const d=name===w?100:p.host.includes(w)?50:0;
+    s+=1+d+(d&&p.root?30:0)+(t.includes(w)?20:0)+(x.includes(w)?3:0);
+  }
+  return s+15*Math.log2(1+(refs.get(p.dom)?.size||0))+(p.root?5:0);
+}
+
+function el(tag,text,parent){const e=document.createElement(tag);e.textContent=text;parent.append(e);return e}
+
+function search(){
+  const words=$('q').value.toLowerCase().split(/\s+/).filter(Boolean),r=$('r');
+  r.textContent='';
+  $('m').classList.toggle('on',words.length>0);
+  if(!words.length)return;
+  const t0=performance.now();
+  const hits=pages.map(p=>[score(p,words),p]).filter(h=>h[0]).sort((a,b)=>b[0]-a[0]);
+  el('p',hits.length?`${hits.length} results in ${(performance.now()-t0).toFixed(0)} ms`:'No results. Try a shorter word.',r);
+  for(const [,p] of hits.slice(0,50)){
+    const a=el('article','',r),l=el('a',p.title||p.url,a);
+    l.href=p.url;l.rel='noreferrer';
+    el('small',`${p.url} (linked by ${refs.get(p.dom)?.size||0} sites)`,a);
+    el('p',p.text.slice(0,180),a);
+  }
+}
+let timer;$('q').oninput=()=>{clearTimeout(timer);timer=setTimeout(search,120)};
+
+// IndexedDB keeps the last DB for offline use
+const idb=(mode,fn)=>new Promise((ok,no)=>{
+  const o=indexedDB.open('brainsearch',1);
+  o.onupgradeneeded=()=>o.result.createObjectStore('db');
+  o.onerror=no;
+  o.onsuccess=()=>{const rq=fn(o.result.transaction('db',mode).objectStore('db'));rq.onsuccess=()=>ok(rq.result);rq.onerror=no};
+});
+
+async function use(blob){
+  const head=new Uint8Array(await blob.slice(0,2).arrayBuffer());
+  const stream=head[0]===31&&head[1]===139?blob.stream().pipeThrough(new DecompressionStream('gzip')):blob.stream();
+  parse(await new Response(stream).text());
+}
+const save=b=>idb('readwrite',s=>s.put(b,'file')).catch(()=>{});
+
+$('f').onchange=async e=>{const b=e.target.files[0];if(b){await use(b);save(b)}};
+
+(async()=>{
+  try{
+    const res=await fetch('brain.tsv',{cache:'no-cache'});
+    if(!res.ok)throw 0;
+    const b=await res.blob();await use(b);save(b);
+  }catch{
+    const b=await idb('readonly',s=>s.get('file')).catch(()=>null);
+    if(b)use(b);else $('st').textContent='No database yet.';
+  }
+})();
+if('serviceWorker' in navigator&&location.protocol!=='file:')navigator.serviceWorker.register('sw.js');
+
+// background: drifting link network
+const c=$('c'),g=c.getContext('2d'),dots=Array.from({length:60},()=>({x:Math.random(),y:Math.random(),vx:(Math.random()-.5)/4000,vy:(Math.random()-.5)/4000}));
+const still=matchMedia('(prefers-reduced-motion:reduce)').matches;
+function draw(){
+  const w=c.width=innerWidth,h=c.height=innerHeight;
+  g.fillStyle=g.strokeStyle='#38e1ff';
+  dots.forEach((a,i)=>{
+    a.x=(a.x+a.vx+1)%1;a.y=(a.y+a.vy+1)%1;
+    g.globalAlpha=.5;g.fillRect(a.x*w,a.y*h,2,2);
+    for(const b of dots.slice(i+1)){
+      const d=Math.hypot((a.x-b.x)*w,(a.y-b.y)*h);
+      if(d<130){g.globalAlpha=(1-d/130)*.25;g.beginPath();g.moveTo(a.x*w,a.y*h);g.lineTo(b.x*w,b.y*h);g.stroke()}
+    }
+  });
+  if(!still)requestAnimationFrame(draw);
+}
+draw();
+</script></body></html>
