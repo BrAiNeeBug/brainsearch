@@ -163,7 +163,9 @@ $('f').onchange=async e=>{const b=e.target.files[0];if(b){await use(b);save(b)}}
 
 (async()=>{
   try{
-    const res=await fetch('brain.tsv',{cache:'no-cache'});
+    // prefer the gzipped DB, fall back to the plain one
+    let res=await fetch('brain.tsv.gz',{cache:'no-cache'});
+    if(!res.ok)res=await fetch('brain.tsv',{cache:'no-cache'});
     if(!res.ok)throw 0;
     const b=await res.blob();await use(b);save(b);
   }catch{
