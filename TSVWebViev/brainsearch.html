@@ -35,7 +35,7 @@ section{margin-top:12px}h2{margin:0 0 6px;font-size:16px;font-weight:500}
 </main>
 <script>
 const $=id=>document.getElementById(id);
-let pages=[],refs=new Map(),stats=false;
+let pages=[],refs=new Map(),hrefs=new Map(),stats=false;
 
 const site=h=>{
   if(/^[\d.]+$/.test(h))return h;
@@ -49,7 +49,7 @@ const decode=s=>s.replace(/&(#\d+|#x[\da-f]+|[a-z][a-z\d]+);/gi,m=>{ta.innerHTML
 
 // line: url <TAB> title <TAB> text <TAB> linked hosts (comma separated)
 function parse(src){
-  pages=[];refs=new Map();
+  pages=[];refs=new Map();hrefs=new Map();
   for(const line of src.split(/\r?\n/)){
     let [url,title='',text='',links='']=line.split('\t');
     title=decode(title);text=decode(text);
@@ -60,10 +60,12 @@ function parse(src){
       hay:(url+' '+title+' '+text).toLowerCase()});
     for(const l of links.split(',')){
       if(!l)continue;
-      const to=site(l.trim().toLowerCase().replace(/^www\./,''));
+      const h=l.trim().toLowerCase().replace(/^www\./,''),to=site(h);
       if(to===dom)continue;               // own links don't count
       if(!refs.has(to))refs.set(to,new Set());
       refs.get(to).add(dom);              // one vote per domain
+      if(!hrefs.has(h))hrefs.set(h,new Set());
+      hrefs.get(h).add(dom);              // same per host, ranks subdomains
     }
   }
   $('st').textContent=pages.length.toLocaleString('en')+' pages ready.';
@@ -76,9 +78,11 @@ function score(p,words){
   for(const w of words){
     if(!p.hay.includes(w))return 0;
     const d=name===w?100:p.host.includes(w)?50:0;
-    s+=1+d+(d&&p.root?30:0)+(t.includes(w)?20:0)+(x.includes(w)?3:0);
+    // searching a site name: main page (domain or www.) first, then its subdomains
+    const main=d===100&&p.host===p.dom?(p.root?80:10):0;
+    s+=1+d+main+(d&&p.root?30:0)+(t.includes(w)?20:0)+(x.includes(w)?3:0);
   }
-  return s+15*Math.log2(1+(refs.get(p.dom)?.size||0))+(p.root?5:0);
+  return s+8*Math.log2(1+(refs.get(p.dom)?.size||0))+7*Math.log2(1+(hrefs.get(p.host)?.size||0))+(p.root?5:0);
 }
 
 function el(tag,text,parent){const e=document.createElement(tag);e.textContent=text;parent.append(e);return e}
@@ -97,7 +101,7 @@ function search(){
   for(const [,p] of hits.slice(0,50)){
     const a=el('article','',r),l=el('a',p.title||p.url,a);
     l.href=p.url;l.rel='noreferrer';
-    el('small',`${p.url} (linked by ${refs.get(p.dom)?.size||0} sites)`,a);
+    el('small',`${p.url} (linked by ${hrefs.get(p.host)?.size||0} sites)`,a);
     el('p',p.text.slice(0,180),a);
   }
 }
