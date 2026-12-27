@@ -7,6 +7,8 @@
 #include <FTPEx.au3>
 #include <TrayConstants.au3>
 #include <Color.au3>
+#include <GUIConstantsEx.au3>
+#include <EditConstants.au3>
 ; BrAiNSearch v5 - tiny web crawler + search engine in one script
 ; Tray icon = admin menu, web UI = search, one hidden crawler child process (no tray icon)
 ; Seeds: seeds.txt (one URL per line). Web UI: http://127.0.0.1:8080/  (see brainsearch.ini)
@@ -23,8 +25,9 @@ Global Const $EXPORT = $bsfiles_path & "\brain.tsv"
 Global Const $SEEDS = $bsfiles_path & "\seeds.txt"
 Global Const $STATUS = $bsfiles_path & "\status.txt"
 Global Const $PAUSEFLAG = $bsfiles_path & "\pause.flag"
-Global Const $HMAX = 20000
-Global Const $UA = "BrAiNSearch/0.5 (hobby crawler)"
+Global Const $HMAX = 100000
+Global $dDom = ObjCreate("Scripting.Dictionary")
+Global Const $UA = "BrAiNSearch/0.6 (hobby crawler)"
 
 Global $oErr = ObjEvent("AutoIt.Error", "_ComErr")
 Global $oHttp
@@ -46,10 +49,12 @@ Global $aLines[1] = [""]
 Global $iCacheSize = -1
 Global $iParentPid = 0
 Global $bPaused = False, $bStopped = False
-Global $idOpen, $idPause, $idStop, $idExit, $idExport
+Global $idOpen, $idPause, $idStop, $idExit, $idExport, $idAuto
+Global Const $RUNKEY = "HKCU\Software\Microsoft\Windows\CurrentVersion\Run"
 Global $sBind, $iPort, $iMaxHost, $iDelay, $iTimeout, $bAllowQuery
 Global $iExportMin, $sUploadDir, $sFtpHost, $iFtpPort, $sFtpUser, $sFtpPass, $sFtpPath
 Global $sUploadState = "no export yet"
+Global $bWeb, $iListen = -1, $idOptions
 
 _LoadConfig()
 
@@ -90,6 +95,10 @@ Func _LoadConfig()
     $sFtpUser = _Cfg("FtpUser", "")
     $sFtpPass = _Cfg("FtpPass", "")
     $sFtpPath = _Cfg("FtpPath", "/brain.tsv")
+    $bWeb = (_Cfg("WebServer", "1") = "1")
+    ; switched off targets keep their settings in the ini
+    If _Cfg("UploadDirOn", String(Int($sUploadDir <> ""))) <> "1" Then $sUploadDir = ""
+    If _Cfg("FtpOn", String(Int($sFtpHost <> ""))) <> "1" Then $sFtpHost = ""
 EndFunc
 
 ; reads a key and adds it to the ini if missing
@@ -163,22 +172,28 @@ Func _LoadDb()
     Local $a = StringSplit(FileRead($h), @LF, 2)
     FileClose($h)
 
-    Local $i, $f, $m, $dTmp = ObjCreate("Scripting.Dictionary"), $iRoots = 0
+    Local $i, $f, $sDom, $sOut, $dTmp = ObjCreate("Scripting.Dictionary"), $iPend = 0
     For $i = 0 To UBound($a) - 1
         $f = StringSplit($a[$i], @TAB, 2)
         If UBound($f) < 6 Then ContinueLoop
+        $sDom = _MainDomain(_HostOf($f[3]))
+        $dDom.Item($sDom) = 1
         $dHash.Item($f[0]) = 1
         $dSeen.Item($f[3]) = 1
+        $dSeen.Item("https://" & $sDom & "/") = 1
     Next
 
+    ; resume with domains which are linked but not stored yet (newest first)
     For $i = UBound($a) - 1 To 0 Step -1
-        If $iRoots >= 100 Then ExitLoop
-        $m = StringRegExp($a[$i], "^[^\t]*\t[^\t]*\t[^\t]*\t(https?://[^/\t]+)", 1)
-        If @error Then ContinueLoop
-        If $dTmp.Exists($m[0]) Then ContinueLoop
-        $dTmp.Item($m[0]) = 1
-        $sReseed &= $m[0] & "/" & @LF
-        $iRoots += 1
+        If $iPend >= 5000 Then ExitLoop
+        $f = StringSplit($a[$i], @TAB, 2)
+        If UBound($f) < 7 Then ContinueLoop
+        For $sOut In StringSplit($f[6], ",", 2)
+            If $sOut = "" Or $dDom.Exists($sOut) Or $dTmp.Exists($sOut) Then ContinueLoop
+            $dTmp.Item($sOut) = 1
+            $sReseed &= "https://" & $sOut & "/" & @LF
+            $iPend += 1
+        Next
     Next
 EndFunc
 
@@ -201,7 +216,7 @@ EndFunc
 Func _Enqueue($sUrl, $bForce = False)
     Local $sHost = _HostOf($sUrl)
     If $sHost = "" Then Return
-    If Not $bForce And $dSeen.Exists($sUrl) Then Return
+    If Not $bForce And ($dSeen.Exists($sUrl) Or $dDom.Exists(_MainDomain($sHost))) Then Return
 
     Local $iCnt = 0
     If $dCount.Exists($sHost) Then $iCnt = $dCount.Item($sHost)
@@ -280,17 +295,52 @@ Func _HostOf($sUrl)
 EndFunc
 
 
+; ---------------------------------------------------------------- main domain
+
+; www.google.de -> google.de, mail.bbc.co.uk -> bbc.co.uk, user.github.io stays
+Func _MainDomain($sHost)
+    $sHost = StringRegExpReplace(StringLower($sHost), "\.$", "")
+    If StringRegExp($sHost, "^[\d.]+$") Then Return $sHost
+    Local $a = StringSplit($sHost, ".", 2), $n = UBound($a), $iKeep = 2
+    If $n <= 2 Then Return $sHost
+    If StringRegExp($sHost, "\.(co|com|org|net|ac|gov|edu)\.[a-z]{2}$") Then $iKeep = 3
+    If StringRegExp($sHost, "\.(github\.io|gitlab\.io|blogspot\.com|wordpress\.com|netlify\.app|vercel\.app|pages\.dev|web\.app)$") Then $iKeep = 3
+
+    Local $s = $a[$n - 1], $i
+    For $i = 2 To _Min($iKeep, $n)
+        $s = $a[$n - $i] & "." & $s
+    Next
+    Return $s
+EndFunc
+
+; bot checks, captchas, error and redirect pages
+Func _IsJunk($sTitle)
+    Return StringRegExp($sTitle, "(?i)^\s*(just a moment|checking your browser|attention required|access denied|are you a robot|are you human|verify(ing)? (you|that)|security check|please wait|one moment|redirecting|before you continue|bevor (du|sie)|(error )?(401|403|404|429|500|502|503)\b|page not found|forbidden|captcha|log ?in$|sign ?in$)")
+EndFunc
+
+
 ; ---------------------------------------------------------------- fetching
 
 Func _Process($sUrl)
-    If Not _Fetch($sUrl) Then Return
+    Local $bWww = False
+    If Not _Fetch($sUrl) Then
+        ; bare domain does not answer: try www, then plain http
+        Local $m = StringRegExp($sUrl, "^https://([^/]+)/$", 1)
+        If @error Then Return
+        If $m[0] <> _MainDomain($m[0]) Then Return
+        If _Fetch("https://www." & $m[0] & "/") Then
+            $bWww = True
+        ElseIf Not _Fetch("http://" & $m[0] & "/") Then
+            Return
+        EndIf
+    EndIf
     $iFetched += 1
 
-    Local $sMeta = "", $m = StringRegExp($sBody, '(?i)<meta[^>]+name\s*=\s*["'']robots["''][^>]*content\s*=\s*["'']([^"'']*)', 1)
-    If Not @error Then $sMeta = StringLower($m[0])
+    Local $sMeta = "", $m2 = StringRegExp($sBody, '(?i)<meta[^>]+name\s*=\s*["'']robots["''][^>]*content\s*=\s*["'']([^"'']*)', 1)
+    If Not @error Then $sMeta = StringLower($m2[0])
 
-    If Not StringInStr($sMeta, "noindex") Then _Store()
-    If Not StringInStr($sMeta, "nofollow") Then _Links()
+    If Not StringInStr($sMeta, "noindex") Then _Store($sUrl, $bWww)
+    If Not StringInStr($sMeta, "nofollow") Then _Links($sUrl)
 EndFunc
 
 ; one GET, redirects are NOT followed automatically (checked manually in _Fetch)
@@ -330,7 +380,8 @@ Func _Fetch($sUrl)
         If $iStatus = 301 Or $iStatus = 302 Or $iStatus = 303 Or $iStatus = 307 Or $iStatus = 308 Then
             If $sLoc = "" Then Return False
             $sCur = _Abs($sCur, $sLoc)
-            If $sCur = "" Or $dSeen.Exists($sCur) Then Return False
+            If $sCur = "" Then Return False
+            If $dSeen.Exists($sCur) And Not StringRegExp($sCur, "^https?://[^/]+/$") Then Return False
             $dSeen.Item($sCur) = 1
             ContinueLoop
         EndIf
@@ -351,34 +402,43 @@ Func _Fetch($sUrl)
     Return False
 EndFunc
 
-Func _Store()
-    If $dHash.Exists($sHash) Then Return
-    $dHash.Item($sHash) = 1
+; one entry per main domain, only taken from its start page
+Func _Store($sUrl, $bWww)
+    Local $sDom = _MainDomain(_HostOf($sUrl))
+    If $dDom.Exists($sDom) Or $dHash.Exists($sHash) Then Return
+    If Not StringRegExp($sUrl, "^https?://(www\.)?\Q" & $sDom & "\E/?$") Then Return
+    If _MainDomain(_HostOf($sFinal)) <> $sDom Then Return
+    If StringRegExp(_HostOf($sFinal), "^(consent|accounts?|login|auth|sso)\.") Then Return
 
-    Local $aHost = StringSplit(_HostInfo($sFinal), "|", 2)
     Local $sTitle = "", $sDesc = ""
-
     Local $m = StringRegExp($sBody, "(?is)<title[^>]*>(.*?)</title>", 1)
     If Not @error Then $sTitle = _Clean($m[0], 120)
+    If _IsJunk($sTitle) Then Return
 
     $m = StringRegExp($sBody, '(?is)<meta[^>]+name\s*=\s*["'']description["''][^>]*content\s*=\s*["'']([^"'']*)', 1)
     If Not @error Then $sDesc = _Clean($m[0], 160)
 
+    Local $sSave = StringLeft($sFinal, StringInStr($sFinal, "://") + 2) & $sDom & "/"
+    If $bWww Then $sSave = "https://www." & $sDom & "/"
+    Local $aHost = StringSplit(_HostInfo($sFinal), "|", 2)
+
     Local $h = FileOpen($DB, 1 + 256)
     If $h = -1 Then Return
-    FileWrite($h, $sHash & @TAB & $aHost[0] & @TAB & $aHost[1] & @TAB & $sFinal & @TAB & $sTitle & @TAB & $sDesc & @TAB & _OutHosts() & @LF)
+    FileWrite($h, $sHash & @TAB & $aHost[0] & @TAB & $aHost[1] & @TAB & $sSave & @TAB & $sTitle & @TAB & $sDesc & @TAB & _OutHosts() & @LF)
     FileClose($h)
+    $dHash.Item($sHash) = 1
+    $dDom.Item($sDom) = 1
 EndFunc
 
-; comma separated list of other hosts this page links to (for ranking)
+; comma separated list of other main domains this page links to (for ranking)
 Func _OutHosts()
     Local $a = StringRegExp($sBody, '(?is)<a\s[^>]*?href\s*=\s*["'']\s*(?:https?:)?//([a-z0-9\-]+(?:\.[a-z0-9\-]+)+)(?=[:/"''?#])', 3)
     If @error Then Return ""
 
-    Local $sOwn = StringRegExpReplace(_HostOf($sFinal), "^www\.", ""), $sList = "", $sHost, $i, $n = 0
+    Local $sOwn = _MainDomain(_HostOf($sFinal)), $sList = "", $sHost, $i, $n = 0
     Local $dOut = ObjCreate("Scripting.Dictionary")
     For $i = 0 To UBound($a) - 1
-        $sHost = StringRegExpReplace(StringLower($a[$i]), "^www\.", "")
+        $sHost = _MainDomain($a[$i])
         If $sHost = $sOwn Or $dOut.Exists($sHost) Then ContinueLoop
         $dOut.Item($sHost) = 1
         $sList &= "," & $sHost
@@ -388,24 +448,14 @@ Func _OutHosts()
     Return StringTrimLeft($sList, 1)
 EndFunc
 
-; only <a href> links, max 15 internal and 25 external new links per page
-Func _Links()
-    Local $a = StringRegExp($sBody, '(?is)<a\s[^>]*?href\s*=\s*["'']([^"'']+)["'']', 3)
-    If @error Then Return
+; only start pages of other domains are queued, subpages are ignored
+Func _Links($sUrl)
+    Local $sOwn = _MainDomain(_HostOf($sUrl))
+    _Enqueue("https://" & $sOwn & "/")
 
-    Local $sHostNow = _HostOf($sFinal), $iInt = 0, $iExt = 0, $i, $sAbs
-    For $i = 0 To UBound($a) - 1
-        $sAbs = _Abs($sFinal, $a[$i])
-        If $sAbs = "" Or $dSeen.Exists($sAbs) Then ContinueLoop
-
-        If _HostOf($sAbs) = $sHostNow Then
-            If $iInt >= 15 Then ContinueLoop
-            $iInt += 1
-        Else
-            If $iExt >= 25 Then ContinueLoop
-            $iExt += 1
-        EndIf
-        _Enqueue($sAbs)
+    For $sDom In StringSplit(_OutHosts(), ",", 2)
+        If $sDom = "" Or StringRegExp($sDom, "^[\d.]+$") Then ContinueLoop
+        _Enqueue("https://" & $sDom & "/")
     Next
 EndFunc
 
@@ -772,34 +822,39 @@ Func _ServerMain()
     Opt("TrayMenuMode", 3)
     $idOpen = TrayCreateItem("Open web UI")
     $idExport = TrayCreateItem("Export brain.tsv")
+    $idOptions = TrayCreateItem("Options...")
     TrayCreateItem("")
     $idPause = TrayCreateItem("Pause crawler")
     $idStop = TrayCreateItem("Stop crawler")
     TrayCreateItem("")
+    $idAuto = TrayCreateItem("Start with Windows")
+    If RegRead($RUNKEY, "BrAiNSearch") = _AutoStartCmd() Then TrayItemSetState($idAuto, $TRAY_CHECKED)
     $idExit = TrayCreateItem("Exit")
     TraySetState($TRAY_ICONSTATE_SHOW)
 
+    _Migrate()
     _CompressData()
     _StartCrawler()
 
-    Local $iListen = TCPListen($sBind, $iPort)
-    If @error Then
-        MsgBox(16, "BrAiNSearch", "Cannot listen on " & $sBind & ":" & $iPort)
-        Exit
-    EndIf
+    _StartWeb()
 
     Local $iSock, $sHost, $tTip = TimerInit(), $tExport = TimerInit()
     _UpdateTip()
 
     While 1
-        $iSock = TCPAccept($iListen)
-        If $iSock >= 0 Then _Serve($iSock)
+        If $iListen >= 0 Then
+            $iSock = TCPAccept($iListen)
+            If $iSock >= 0 Then _Serve($iSock)
+        EndIf
 
         Switch TrayGetMsg()
             Case $idOpen
                 $sHost = $sBind
                 If $sHost = "0.0.0.0" Then $sHost = "127.0.0.1"
                 ShellExecute("http://" & $sHost & ":" & $iPort & "/")
+            Case $idOptions
+                _Options()
+                _UpdateTip()
             Case $idExport
                 _Export(True)
                 _UpdateTip()
@@ -809,6 +864,8 @@ Func _ServerMain()
             Case $idStop
                 _ToggleStop()
                 _UpdateTip()
+            Case $idAuto
+                _ToggleAutoStart()
             Case $idExit
                 ExitLoop
         EndSwitch
@@ -825,6 +882,169 @@ Func _ServerMain()
 
         Sleep(10)
     WEnd
+EndFunc
+
+; (re)starts or stops the local web server according to the config
+Func _StartWeb()
+    If $iListen >= 0 Then TCPCloseSocket($iListen)
+    $iListen = -1
+    TrayItemSetState($idOpen, $TRAY_DISABLE)
+    If Not $bWeb Then Return
+
+    $iListen = TCPListen($sBind, $iPort)
+    If @error Then
+        $iListen = -1
+        MsgBox(16, "BrAiNSearch", "Cannot listen on " & $sBind & ":" & $iPort)
+        Return
+    EndIf
+    TrayItemSetState($idOpen, $TRAY_ENABLE)
+EndFunc
+
+
+; ---------------------------------------------------------------- options window
+
+Func _Options()
+    TrayItemSetState($idOptions, $TRAY_DISABLE)
+    Local $hGui = GUICreate("BrAiNSearch Options", 420, 478)
+
+    GUICtrlCreateGroup("Web server", 10, 8, 400, 52)
+    Local $cWeb = _Check("Enabled", 22, 28, "WebServer")
+    GUICtrlSetPos($cWeb, 22, 28, 70, 20)
+    GUICtrlCreateLabel("Bind IP", 120, 31, 40, 18)
+    Local $cBind = GUICtrlCreateInput($sBind, 164, 28, 95, 21)
+    GUICtrlCreateLabel("Port", 270, 31, 30, 18)
+    Local $cPort = GUICtrlCreateInput($iPort, 305, 28, 90, 21, $ES_NUMBER)
+
+    GUICtrlCreateGroup("Export", 10, 68, 400, 108)
+    GUICtrlCreateLabel("Every (minutes, 0 = off)", 22, 91, 130, 18)
+    Local $cEvery = GUICtrlCreateInput($iExportMin, 160, 88, 70, 21, $ES_NUMBER)
+    Local $cDirOn = _Check("Copy to folder / SMB share", 22, 115, "UploadDirOn")
+    Local $cDir = GUICtrlCreateInput(IniRead($INI, "cfg", "UploadDir", ""), 22, 142, 300, 21)
+    Local $cBrowse = GUICtrlCreateButton("Browse...", 328, 140, 70, 25)
+
+    GUICtrlCreateGroup("FTP upload", 10, 184, 400, 160)
+    Local $cFtpOn = _Check("Enabled", 22, 204, "FtpOn")
+    Local $cHost = _Field("Host", 232, "FtpHost", "")
+    Local $cFtpPort = _Field("Port", 258, "FtpPort", "21")
+    Local $cUser = _Field("User", 284, "FtpUser", "")
+    Local $cPass = _Field("Password", 310, "FtpPass", "", $ES_PASSWORD)
+
+    GUICtrlCreateGroup("Crawler", 10, 350, 400, 80)
+    GUICtrlCreateLabel("Delay per host (ms)", 22, 374, 100, 18)
+    Local $cDelay = GUICtrlCreateInput($iDelay, 126, 371, 70, 21, $ES_NUMBER)
+    GUICtrlCreateLabel("Timeout (ms)", 222, 374, 75, 18)
+    Local $cTimeout = GUICtrlCreateInput($iTimeout, 305, 371, 90, 21, $ES_NUMBER)
+
+    GUICtrlCreateLabel("Max pages/host", 22, 402, 100, 18)
+    Local $cMax = GUICtrlCreateInput($iMaxHost, 126, 399, 70, 21, $ES_NUMBER)
+    Local $cQuery = _Check("Allow query strings (?...)", 222, 399, "AllowQuery")
+    GUICtrlSetPos($cQuery, 222, 399, 180, 20)
+
+    Local $cSave = GUICtrlCreateButton("Save", 244, 442, 80, 27)
+    Local $cCancel = GUICtrlCreateButton("Cancel", 330, 442, 80, 27)
+    GUISetState(@SW_SHOW, $hGui)
+
+    Local $sDir, $iOldDelay = $iDelay, $iOldTimeout = $iTimeout
+    Local $iOldMax = $iMaxHost, $bOldQuery = $bAllowQuery
+    While 1
+        Switch GUIGetMsg()
+            Case $GUI_EVENT_CLOSE, $cCancel
+                ExitLoop
+            Case $cBrowse
+                $sDir = FileSelectFolder("Upload folder", "", 0, "", $hGui)
+                If Not @error Then GUICtrlSetData($cDir, $sDir)
+            Case $cSave
+                _Save("WebServer", $cWeb, True)
+                _Save("Bind", $cBind)
+                _Save("Port", $cPort)
+                _Save("MaxPagesPerHost", $cMax)
+                _Save("AllowQuery", $cQuery, True)
+                _Save("ExportEveryMin", $cEvery)
+                _Save("UploadDirOn", $cDirOn, True)
+                _Save("UploadDir", $cDir)
+                _Save("FtpOn", $cFtpOn, True)
+                _Save("FtpHost", $cHost)
+                _Save("FtpPort", $cFtpPort)
+                _Save("FtpUser", $cUser)
+                _Save("FtpPass", $cPass)
+                _Save("HostDelayMs", $cDelay)
+                _Save("TimeoutMs", $cTimeout)
+                _LoadConfig()
+                _StartWeb()
+                ; the crawler reads the ini only on start
+                If Not $bStopped And ($iDelay <> $iOldDelay Or $iTimeout <> $iOldTimeout Or $iMaxHost <> $iOldMax Or $bAllowQuery <> $bOldQuery) Then
+                    _StopCrawler()
+                    _StartCrawler()
+                EndIf
+                ExitLoop
+        EndSwitch
+    WEnd
+
+    GUIDelete($hGui)
+    TrayItemSetState($idOptions, $TRAY_ENABLE)
+EndFunc
+
+Func _Check($sText, $x, $y, $sKey)
+    Local $id = GUICtrlCreateCheckbox($sText, $x, $y, 200, 20)
+    If IniRead($INI, "cfg", $sKey, "0") = "1" Then GUICtrlSetState($id, $GUI_CHECKED)
+    Return $id
+EndFunc
+
+Func _Field($sLabel, $y, $sKey, $sDefault, $iStyle = 0)
+    GUICtrlCreateLabel($sLabel, 22, $y + 3, 80, 18)
+    Local $sVal = IniRead($INI, "cfg", $sKey, $sDefault)
+    If $iStyle Then Return GUICtrlCreateInput($sVal, 110, $y, 288, 21, BitOR($iStyle, $ES_AUTOHSCROLL))
+    Return GUICtrlCreateInput($sVal, 110, $y, 288, 21)
+EndFunc
+
+Func _Save($sKey, $id, $bCheck = False)
+    Local $sVal = StringStripWS(GUICtrlRead($id), 3)
+    If $bCheck Then $sVal = String(Int(BitAND(GUICtrlRead($id), $GUI_CHECKED) = $GUI_CHECKED))
+    IniWrite($INI, "cfg", $sKey, $sVal)
+EndFunc
+
+
+; one time: shrink an old database to one start page per main domain (backup: .bak)
+Func _Migrate()
+    If IniRead($INI, "cfg", "DbVersion", "1") = "2" Then Return
+    Local $h = FileOpen($DB, 256)
+    If $h <> -1 Then
+        Local $a = StringSplit(FileRead($h), @LF, 2), $f, $m, $sDom, $sOut, $sNew, $sList, $i
+        FileClose($h)
+        If Not FileExists($DB & ".bak") And Not FileCopy($DB, $DB & ".bak") Then Return
+
+        Local $dKeep = ObjCreate("Scripting.Dictionary"), $dOut
+        For $i = 0 To UBound($a) - 1
+            $f = StringSplit($a[$i], @TAB, 2)
+            If UBound($f) < 6 Then ContinueLoop
+            $m = StringRegExp($f[3], "^(https?)://(www\.)?([^/]+)/$", 1)
+            If @error Then ContinueLoop
+            $sDom = _MainDomain($m[2])
+            If $m[2] <> $sDom Or _IsJunk($f[4]) Then ContinueLoop
+            If $dKeep.Exists($sDom) And $m[1] <> "" Then ContinueLoop
+
+            $sList = ""
+            If UBound($f) > 6 Then
+                $dOut = ObjCreate("Scripting.Dictionary")
+                For $sOut In StringSplit($f[6], ",", 2)
+                    $sOut = _MainDomain($sOut)
+                    If $sOut <> "" And $sOut <> $sDom Then $dOut.Item($sOut) = 1
+                Next
+                For $sOut In $dOut.Keys
+                    $sList &= "," & $sOut
+                Next
+            EndIf
+            $dKeep.Item($sDom) = $f[0] & @TAB & $f[1] & @TAB & $f[2] & @TAB & $m[0] & "://" & $sDom & "/" & @TAB & $f[4] & @TAB & $f[5] & @TAB & StringTrimLeft($sList, 1)
+        Next
+
+        $h = FileOpen($DB, 2 + 256)
+        If $h = -1 Then Return
+        For $sNew In $dKeep.Items
+            FileWrite($h, $sNew & @LF)
+        Next
+        FileClose($h)
+    EndIf
+    IniWrite($INI, "cfg", "DbVersion", "2")
 EndFunc
 
 ; transparent NTFS compression: crawler and search keep using the files as usual
@@ -874,6 +1094,20 @@ Func _ToggleStop()
         FileDelete($PAUSEFLAG)
         $bPaused = False
         TrayItemSetText($idPause, "Pause crawler")
+    EndIf
+EndFunc
+
+; autostart for the current user only, no admin rights needed
+Func _AutoStartCmd()
+    If @Compiled Then Return '"' & @ScriptFullPath & '"'
+    Return '"' & @AutoItExe & '" "' & @ScriptFullPath & '"'
+EndFunc
+
+Func _ToggleAutoStart()
+    If RegRead($RUNKEY, "BrAiNSearch") = _AutoStartCmd() Then
+        If RegDelete($RUNKEY, "BrAiNSearch") = 1 Then TrayItemSetState($idAuto, $TRAY_UNCHECKED)
+    Else
+        If RegWrite($RUNKEY, "BrAiNSearch", "REG_SZ", _AutoStartCmd()) Then TrayItemSetState($idAuto, $TRAY_CHECKED)
     EndIf
 EndFunc
 
