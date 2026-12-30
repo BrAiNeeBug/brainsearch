@@ -9,7 +9,7 @@
 #include <Color.au3>
 #include <GUIConstantsEx.au3>
 #include <EditConstants.au3>
-; BrAiNSearch v5 - tiny web crawler + search engine in one script
+; BrAiNSearch v0.6 - tiny web crawler + search engine in one script
 ; Tray icon = admin menu, web UI = search, one hidden crawler child process (no tray icon)
 ; Seeds: seeds.txt (one URL per line). Web UI: http://127.0.0.1:8080/  (see brainsearch.ini)
 ; Safety: GET only, only ports 80/443, only public IPs (also after redirects), no query strings by default,
