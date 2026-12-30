@@ -172,11 +172,13 @@ Func _LoadDb()
     Local $a = StringSplit(FileRead($h), @LF, 2)
     FileClose($h)
 
-    Local $i, $f, $sDom, $sOut, $dTmp = ObjCreate("Scripting.Dictionary"), $iPend = 0
+    Local $i, $f, $sDom, $sHost, $sOut, $dTmp = ObjCreate("Scripting.Dictionary"), $iPend = 0
     For $i = 0 To UBound($a) - 1
         $f = StringSplit($a[$i], @TAB, 2)
         If UBound($f) < 6 Then ContinueLoop
-        $sDom = _MainDomain(_HostOf($f[3]))
+        $sHost = _HostOf($f[3])
+        If Not _IsAllowedHost($sHost) Then ContinueLoop
+        $sDom = _MainDomain($sHost)
         $dDom.Item($sDom) = 1
         $dHash.Item($f[0]) = 1
         $dSeen.Item($f[3]) = 1
@@ -215,7 +217,7 @@ EndFunc
 
 Func _Enqueue($sUrl, $bForce = False)
     Local $sHost = _HostOf($sUrl)
-    If $sHost = "" Then Return
+    If $sHost = "" Or Not _IsAllowedHost($sHost) Then Return
     If Not $bForce And ($dSeen.Exists($sUrl) Or $dDom.Exists(_MainDomain($sHost))) Then Return
 
     Local $iCnt = 0
@@ -294,13 +296,21 @@ Func _HostOf($sUrl)
     Return StringLower($m[0])
 EndFunc
 
+; GitHub Pages: crawl only the apex github.io site, not tenant subdomains.
+Func _IsAllowedHost($sHost)
+    If $sHost = "" Then Return False
+    If StringRegExp($sHost, "(?i)\.github\.io$") And $sHost <> "www.github.io" Then Return False
+    Return True
+EndFunc
+
 
 ; ---------------------------------------------------------------- main domain
 
-; www.google.de -> google.de, mail.bbc.co.uk -> bbc.co.uk, user.github.io stays
+; www.google.de -> google.de, mail.bbc.co.uk -> bbc.co.uk, GitHub Pages subdomains are excluded
 Func _MainDomain($sHost)
     $sHost = StringRegExpReplace(StringLower($sHost), "\.$", "")
     If StringRegExp($sHost, "^[\d.]+$") Then Return $sHost
+    If StringRegExp($sHost, "(?i)(^|\.)github\.io$") Then Return "github.io"
     Local $a = StringSplit($sHost, ".", 2), $n = UBound($a), $iKeep = 2
     If $n <= 2 Then Return $sHost
     If StringRegExp($sHost, "\.(co|com|org|net|ac|gov|edu)\.[a-z]{2}$") Then $iKeep = 3
@@ -529,6 +539,7 @@ Func _Export($bManual = False)
     For $i = 0 To UBound($aLines) - 1
         $f = StringSplit($aLines[$i], @TAB, 2)
         If UBound($f) < 6 Then ContinueLoop
+        If Not _IsAllowedHost(_HostOf($f[3])) Then ContinueLoop
         $sLinks = ""
         If UBound($f) > 6 Then $sLinks = $f[6]
         $dOut.Item($f[3]) = $f[3] & @TAB & $f[4] & @TAB & $f[5] & @TAB & $sLinks ; newest entry wins
@@ -617,6 +628,7 @@ Func _SafeUrl($sUrl)
     If @error Then Return ""
 
     Local $sScheme = StringLower($m[0]), $sHost = StringLower($m[1]), $sPort = ""
+    If Not _IsAllowedHost($sHost) Then Return ""
     If UBound($m) > 2 Then $sPort = $m[2]
     If $sPort <> "" Then
         If Not ($sScheme = "http" And $sPort = "80") And Not ($sScheme = "https" And $sPort = "443") Then Return ""
