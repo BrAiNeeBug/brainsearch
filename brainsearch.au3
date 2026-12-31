@@ -9,7 +9,7 @@
 #include <Color.au3>
 #include <GUIConstantsEx.au3>
 #include <EditConstants.au3>
-; BrAiNSearch v0.6 - tiny web crawler + search engine in one script
+; BrAiNSearch v0.7 - tiny web crawler + search engine in one script
 ; Tray icon = admin menu, web UI = search, one hidden crawler child process (no tray icon)
 ; Seeds: seeds.txt (one URL per line). Web UI: http://127.0.0.1:8080/  (see brainsearch.ini)
 ; Safety: GET only, only ports 80/443, only public IPs (also after redirects), no query strings by default,
@@ -177,7 +177,6 @@ Func _LoadDb()
         $f = StringSplit($a[$i], @TAB, 2)
         If UBound($f) < 6 Then ContinueLoop
         $sHost = _HostOf($f[3])
-        If Not _IsAllowedHost($sHost) Then ContinueLoop
         $sDom = _MainDomain($sHost)
         $dDom.Item($sDom) = 1
         $dHash.Item($f[0]) = 1
@@ -296,31 +295,22 @@ Func _HostOf($sUrl)
     Return StringLower($m[0])
 EndFunc
 
-; GitHub Pages: crawl only the apex github.io site, not tenant subdomains.
+; Host access is unrestricted here. The storage rule lives only in _Store().
 Func _IsAllowedHost($sHost)
-    If $sHost = "" Then Return False
-    If StringRegExp($sHost, "(?i)\.github\.io$") And $sHost <> "www.github.io" Then Return False
-    Return True
+    Return $sHost <> ""
 EndFunc
 
 
 ; ---------------------------------------------------------------- main domain
 
-; www.google.de -> google.de, mail.bbc.co.uk -> bbc.co.uk, GitHub Pages subdomains are excluded
+; Always take the final two labels: x.masterdomain. No platform-specific exceptions.
 Func _MainDomain($sHost)
     $sHost = StringRegExpReplace(StringLower($sHost), "\.$", "")
     If StringRegExp($sHost, "^[\d.]+$") Then Return $sHost
-    If StringRegExp($sHost, "(?i)(^|\.)github\.io$") Then Return "github.io"
-    Local $a = StringSplit($sHost, ".", 2), $n = UBound($a), $iKeep = 2
-    If $n <= 2 Then Return $sHost
-    If StringRegExp($sHost, "\.(co|com|org|net|ac|gov|edu)\.[a-z]{2}$") Then $iKeep = 3
-    If StringRegExp($sHost, "\.(github\.io|gitlab\.io|blogspot\.com|wordpress\.com|netlify\.app|vercel\.app|pages\.dev|web\.app)$") Then $iKeep = 3
 
-    Local $s = $a[$n - 1], $i
-    For $i = 2 To _Min($iKeep, $n)
-        $s = $a[$n - $i] & "." & $s
-    Next
-    Return $s
+    Local $a = StringSplit($sHost, ".", 2), $n = UBound($a)
+    If $n <= 2 Then Return $sHost
+    Return $a[$n - 2] & "." & $a[$n - 1]
 EndFunc
 
 ; bot checks, captchas, error and redirect pages
@@ -414,10 +404,11 @@ EndFunc
 
 ; one entry per main domain, only taken from its start page
 Func _Store($sUrl, $bWww)
-    Local $sDom = _MainDomain(_HostOf($sUrl))
+    Local $sHost = _HostOf($sFinal)
+    ; Save only x.masterdomain. Reject deeper hosts before opening/writing the DB.
+    If Not StringRegExp($sHost, "^[^.]+\.[^.]+$") Then Return
+    Local $sDom = $sHost
     If $dDom.Exists($sDom) Or $dHash.Exists($sHash) Then Return
-    If Not StringRegExp($sUrl, "^https?://(www\.)?\Q" & $sDom & "\E/?$") Then Return
-    If _MainDomain(_HostOf($sFinal)) <> $sDom Then Return
     If StringRegExp(_HostOf($sFinal), "^(consent|accounts?|login|auth|sso)\.") Then Return
 
     Local $sTitle = "", $sDesc = ""
@@ -429,7 +420,6 @@ Func _Store($sUrl, $bWww)
     If Not @error Then $sDesc = _Clean($m[0], 160)
 
     Local $sSave = StringLeft($sFinal, StringInStr($sFinal, "://") + 2) & $sDom & "/"
-    If $bWww Then $sSave = "https://www." & $sDom & "/"
     Local $aHost = StringSplit(_HostInfo($sFinal), "|", 2)
 
     Local $h = FileOpen($DB, 1 + 256)
@@ -539,7 +529,6 @@ Func _Export($bManual = False)
     For $i = 0 To UBound($aLines) - 1
         $f = StringSplit($aLines[$i], @TAB, 2)
         If UBound($f) < 6 Then ContinueLoop
-        If Not _IsAllowedHost(_HostOf($f[3])) Then ContinueLoop
         $sLinks = ""
         If UBound($f) > 6 Then $sLinks = $f[6]
         $dOut.Item($f[3]) = $f[3] & @TAB & $f[4] & @TAB & $f[5] & @TAB & $sLinks ; newest entry wins
@@ -844,7 +833,6 @@ Func _ServerMain()
     $idExit = TrayCreateItem("Exit")
     TraySetState($TRAY_ICONSTATE_SHOW)
 
-    _Migrate()
     _CompressData()
     _StartCrawler()
 
@@ -1015,49 +1003,6 @@ Func _Save($sKey, $id, $bCheck = False)
     IniWrite($INI, "cfg", $sKey, $sVal)
 EndFunc
 
-
-; one time: shrink an old database to one start page per main domain (backup: .bak)
-Func _Migrate()
-    If IniRead($INI, "cfg", "DbVersion", "1") = "2" Then Return
-    Local $h = FileOpen($DB, 256)
-    If $h <> -1 Then
-        Local $a = StringSplit(FileRead($h), @LF, 2), $f, $m, $sDom, $sOut, $sNew, $sList, $i
-        FileClose($h)
-        If Not FileExists($DB & ".bak") And Not FileCopy($DB, $DB & ".bak") Then Return
-
-        Local $dKeep = ObjCreate("Scripting.Dictionary"), $dOut
-        For $i = 0 To UBound($a) - 1
-            $f = StringSplit($a[$i], @TAB, 2)
-            If UBound($f) < 6 Then ContinueLoop
-            $m = StringRegExp($f[3], "^(https?)://(www\.)?([^/]+)/$", 1)
-            If @error Then ContinueLoop
-            $sDom = _MainDomain($m[2])
-            If $m[2] <> $sDom Or _IsJunk($f[4]) Then ContinueLoop
-            If $dKeep.Exists($sDom) And $m[1] <> "" Then ContinueLoop
-
-            $sList = ""
-            If UBound($f) > 6 Then
-                $dOut = ObjCreate("Scripting.Dictionary")
-                For $sOut In StringSplit($f[6], ",", 2)
-                    $sOut = _MainDomain($sOut)
-                    If $sOut <> "" And $sOut <> $sDom Then $dOut.Item($sOut) = 1
-                Next
-                For $sOut In $dOut.Keys
-                    $sList &= "," & $sOut
-                Next
-            EndIf
-            $dKeep.Item($sDom) = $f[0] & @TAB & $f[1] & @TAB & $f[2] & @TAB & $m[0] & "://" & $sDom & "/" & @TAB & $f[4] & @TAB & $f[5] & @TAB & StringTrimLeft($sList, 1)
-        Next
-
-        $h = FileOpen($DB, 2 + 256)
-        If $h = -1 Then Return
-        For $sNew In $dKeep.Items
-            FileWrite($h, $sNew & @LF)
-        Next
-        FileClose($h)
-    EndIf
-    IniWrite($INI, "cfg", "DbVersion", "2")
-EndFunc
 
 ; transparent NTFS compression: crawler and search keep using the files as usual
 Func _CompressData()
