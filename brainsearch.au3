@@ -419,7 +419,7 @@ Func _Store($sUrl, $bWww)
     $m = StringRegExp($sBody, '(?is)<meta[^>]+name\s*=\s*["'']description["''][^>]*content\s*=\s*["'']([^"'']*)', 1)
     If Not @error Then $sDesc = _Clean($m[0], 160)
 
-    Local $sSave = StringLeft($sFinal, StringInStr($sFinal, "://") + 2) & $sDom & "/"
+    Local $sSave = StringLeft($sFinal, StringInStr($sFinal, "://") + 2) & $sDom
     Local $aHost = StringSplit(_HostInfo($sFinal), "|", 2)
 
     Local $h = FileOpen($DB, 1 + 256)
